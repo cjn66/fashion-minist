@@ -1,0 +1,6 @@
+numpy>=1.26
+matplotlib>=3.8
+scikit-learn>=1.4
+threadpoolctl>=3.2
+ipykernel>=6
+notebook>=7
