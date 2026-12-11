@@ -18,6 +18,7 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 from sklearn.model_selection import train_test_split
 from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier
+from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
 ROOT = Path(__file__).resolve().parent
@@ -78,6 +79,37 @@ def load_data(data_dir):
         pixels(train_images[val_idx]), train_labels[val_idx],
         pixels(test_images), test_labels,
     )
+
+
+def standardization_statistics(x_train, x_val):
+    """独立核对 Z-score 标准化，统计量只从训练像素估计。"""
+    chunk_size = 4096
+    scaler = StandardScaler()
+    for start in range(0, len(x_train), chunk_size):
+        scaler.partial_fit(x_train[start:start + chunk_size])
+
+    train_stats = StandardScaler()
+    for start in range(0, len(x_train), chunk_size):
+        train_stats.partial_fit(scaler.transform(x_train[start:start + chunk_size]))
+
+    z_val = scaler.transform(x_val)
+    constant = scaler.var_ == 0
+    nonconstant = ~constant
+    return {
+        "nonconstant_columns": int(nonconstant.sum()),
+        "constant_columns": int(constant.sum()),
+        "train_mean_abs_max": float(np.max(np.abs(train_stats.mean_), initial=0.0)),
+        "train_std_max_error": float(np.max(np.abs(np.sqrt(train_stats.var_[nonconstant]) - 1), initial=0.0)),
+        "validation_mean_abs_median": (
+            float(np.median(np.abs(z_val.mean(axis=0, dtype=np.float64)[nonconstant])))
+            if nonconstant.any() else None
+        ),
+        "validation_std_median": (
+            float(np.median(z_val.std(axis=0, dtype=np.float64)[nonconstant]))
+            if nonconstant.any() else None
+        ),
+        "validation_nonzero_const_columns": int(np.count_nonzero(np.any(z_val[:, constant] != 0, axis=0))),
+    }
 
 
 def extract_hog_features(x_flat, cell=4, bins=9):
@@ -315,16 +347,25 @@ def predict_mlp(x, params):
 
 
 def predict_images(images_uint8_or_float, model_path=ROOT / "best_model.npz"):
-    """对外推理接口：接收 (N, 28, 28) 或 (N, 784) 图像数组，输出预测标签索引、类别名称与置信度。"""
-    arr = np.asarray(images_uint8_or_float, dtype=np.float32)
-    if arr.ndim == 2 and arr.shape == (28, 28):
-        arr = arr[None, :, :]
-    flat = arr.reshape(-1, 784)
-    if flat.max() > 1.0:
+    """接收单张或批量图像，输出预测标签索引、类别名称与各类概率。"""
+    arr = np.asarray(images_uint8_or_float)
+    if arr.shape in ((28, 28), (784,)):
+        arr = arr[None, ...]
+    is_image_batch = arr.ndim == 3 and arr.shape[1:] == (28, 28)
+    is_flat_batch = arr.ndim == 2 and arr.shape[1] == 784
+    if not (is_image_batch or is_flat_batch) or len(arr) == 0:
+        raise ValueError("图像形状应为 (28, 28)、(784,)、(N, 28, 28) 或 (N, 784)，且 N 大于 0")
+
+    flat = arr.reshape(-1, 784).astype(np.float32, copy=False)
+    pixel_max = flat.max()
+    if not np.isfinite(flat).all() or flat.min() < 0 or pixel_max > 255:
+        raise ValueError("像素值必须有限且位于 [0, 255]")
+    # 整数始终表示原始灰度；浮点还支持已经缩放到 [0, 1] 的像素。
+    if np.issubdtype(arr.dtype, np.integer) or pixel_max > 1:
         flat = flat / np.float32(255)
     fused = np.hstack([flat, extract_hog_features(flat)])
-    data = np.load(model_path)
-    params = (data["w1"], data["b1"], data["w2"], data["b2"])
+    with np.load(model_path) as data:
+        params = (data["w1"], data["b1"], data["w2"], data["b2"])
     pred_ids, probs = predict_mlp(fused, params)
     return pred_ids, [CLASS_NAMES[i] for i in pred_ids], probs
 
@@ -360,6 +401,7 @@ def run():
     figures.mkdir(exist_ok=True)
     with threadpool_limits(limits=4), config_context(working_memory=96):
         x_train, y_train, x_val, y_val, x_test, y_test = load_data(ROOT / "data")
+        standardization = standardization_statistics(x_train, x_val)
         query, retrieved = retrieve(x_train, x_val, y_val)
         pca = PCA(n_components=PCA_DIMS[-1], svd_solver="randomized", iterated_power=4, random_state=SEED)
         pca.fit(x_train)
@@ -460,18 +502,21 @@ def run():
         ]
         off_diagonal.sort(key=lambda entry: -entry["count"])
 
-        # 对比改进前后（PCA 64 + 5-NN 余弦 vs 像素 + 局部梯度 + 自编两层 MLP）在易混类别上的召回率
+        # 对比 PCA 64 + 余弦 5-NN 与像素 + 局部梯度 MLP 在易混类别上的召回率。
         base_label = "PCA 64 + 5-NN（余弦）"
-        base_cm = confusion_matrix(y_test, test_predictions[base_label], labels=np.arange(len(CLASS_NAMES)))
+        class_ids = np.arange(len(CLASS_NAMES))
+        base_cm = confusion_matrix(y_test, test_predictions[base_label], labels=class_ids)
+        mlp_cm = confusion_matrix(y_test, test_predictions[mlp_label], labels=class_ids)
         base_recalls = (np.diag(base_cm) / base_cm.sum(axis=1)).tolist()
+        mlp_recalls = (np.diag(mlp_cm) / mlp_cm.sum(axis=1)).tolist()
         best_recalls = (np.diag(cm) / cm.sum(axis=1)).tolist()
         focus_indices = [0, 2, 4, 6]  # T恤, 套头衫, 外套, 衬衫
         recall_comparison = [
             {
                 "class_name": CLASS_NAMES[idx],
                 "baseline_recall": base_recalls[idx],
-                "mlp_hog_recall": best_recalls[idx],
-                "delta": best_recalls[idx] - base_recalls[idx],
+                "mlp_hog_recall": mlp_recalls[idx],
+                "delta": mlp_recalls[idx] - base_recalls[idx],
             }
             for idx in focus_indices
         ]
@@ -494,6 +539,7 @@ def run():
         "class_counts": {name: np.bincount(y, minlength=len(CLASS_NAMES)).tolist() for name, y in (
             ("train", y_train), ("validation", y_val), ("test", y_test),
         )},
+        "standardization": standardization,
         "pca": pca_rows,
         "pca_orthogonality_max_error": orthogonality_error,
         "softmax": {

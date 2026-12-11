@@ -70,6 +70,15 @@
       1000
     ]
   },
+  "standardization": {
+    "nonconstant_columns": 784,
+    "constant_columns": 0,
+    "train_mean_abs_max": 1.0393797937366697e-07,
+    "train_std_max_error": 7.861833672961893e-08,
+    "validation_mean_abs_median": 0.007970780778113598,
+    "validation_std_median": 0.9975408313925207,
+    "validation_nonzero_const_columns": 0
+  },
   "pca": [
     {
       "k": 2,
